@@ -1,0 +1,154 @@
+name: Build Android Debug APK
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-android-debug:
+    name: Android Debug APK (WebViewAssetLoader Shell)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install Node dependencies
+        run: |
+          echo "Node: $(node -v) | npm: $(npm -v)"
+          if [ -f "package-lock.json" ]; then
+            echo "Running deterministic npm ci..."
+            npm ci --no-audit --no-fund
+          else
+            echo "::warning::package-lock.json not found; falling back to npm install --no-audit --no-fund."
+            npm install --no-audit --no-fund
+          fi
+
+      - name: TypeScript type check
+        run: npm run lint
+
+      - name: Run Node/TS Android shell & playback core unit tests
+        run: |
+          node scripts/run-tests-node.mjs \
+            tests/android-shell-bridge.test.ts \
+            tests/android-build-assets.test.ts \
+            tests/audio-engine.test.ts \
+            tests/phase2-playback-queue.test.ts \
+            tests/phase75-playback-intelligence.test.ts \
+            tests/vinyl-geometry.test.ts
+
+      - name: Build and stage Android WebView production assets
+        env:
+          DOREMI_BUILD_ID: android-8.1.2-${{ github.run_number }}-${{ github.run_attempt }}
+          DOREMI_SOURCE_REVISION: ${{ github.sha }}
+        run: |
+          npm run build:android:assets
+          test -f android/app/src/main/assets/dist/index.html
+          echo "Staged Android assets verified cleanly."
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Verify Gradle wrapper SHA-256 & Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+          cache-read-only: false
+
+      - name: Verify pinned Gradle distribution checksum matches wrapper properties
+        run: |
+          EXPECTED_SHA="f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6"
+          grep -q "distributionSha256Sum=${EXPECTED_SHA}" android/gradle/wrapper/gradle-wrapper.properties
+          echo "Verified pinned Gradle 8.11.1 SHA-256 in android/gradle/wrapper/gradle-wrapper.properties."
+
+      - name: Run Android Kotlin unit tests & assemble Debug APK
+        run: |
+          gradle -p android testDebugUnitTest assembleDebug --no-daemon --stacktrace
+
+      - name: Inspect and stage Debug APK artifact
+        id: inspect
+        run: |
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::Expected Debug APK not found at $APK_PATH"
+            exit 1
+          fi
+
+          AAPT2_BIN="$(find "${ANDROID_HOME}/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$AAPT2_BIN" ]; then
+            BADGING="$("$AAPT2_BIN" dump badging "$APK_PATH")"
+            echo "$BADGING" | head -n 10
+            if ! echo "$BADGING" | grep -q "name='com.losslessplayer.android.debug'"; then
+              echo "::error::Unexpected package name in Debug APK."
+              exit 1
+            fi
+            if echo "$BADGING" | grep -q "uses-permission: name='android.permission.INTERNET'"; then
+              echo "::error::Unexpected INTERNET permission found in 8.1.2 offline shell APK."
+              exit 1
+            fi
+          fi
+
+          SHORT_SHA="${GITHUB_SHA::7}"
+          OUT_DIR="release-android"
+          OUT_NAME="NOT-Android-8.1.2-debug-${SHORT_SHA}.apk"
+          mkdir -p "$OUT_DIR"
+          cp "$APK_PATH" "${OUT_DIR}/${OUT_NAME}"
+          (cd "$OUT_DIR" && sha256sum "$OUT_NAME" > SHA256SUMS.txt)
+
+          APK_SIZE_BYTES="$(wc -c < "${OUT_DIR}/${OUT_NAME}")"
+          APK_SHA256="$(cut -d' ' -f1 "${OUT_DIR}/SHA256SUMS.txt")"
+
+          cat > "${OUT_DIR}/build-metadata.json" <<EOF
+          {
+            "milestone": "ANDROID-8.1.2",
+            "packageName": "com.losslessplayer.android.debug",
+            "versionName": "0.1.0-shell.8.1.2-debug",
+            "versionCode": 1,
+            "commitSha": "${GITHUB_SHA}",
+            "runId": "${GITHUB_RUN_ID}",
+            "runNumber": "${GITHUB_RUN_NUMBER}",
+            "artifactFile": "${OUT_NAME}",
+            "sizeBytes": ${APK_SIZE_BYTES},
+            "sha256": "${APK_SHA256}"
+          }
+          EOF
+
+          {
+            echo "## NỐT Android 8.1.2 Debug APK"
+            echo "- **Artifact:** \`${OUT_NAME}\`"
+            echo "- **Package:** \`com.losslessplayer.android.debug\`"
+            echo "- **Size:** \`${APK_SIZE_BYTES}\` bytes"
+            echo "- **SHA-256:** \`${APK_SHA256}\`"
+            echo "- **Commit:** \`${GITHUB_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Android Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NOT-Android-8.1.2-debug
+          path: |
+            release-android/NOT-Android-8.1.2-debug-*.apk
+            release-android/SHA256SUMS.txt
+            release-android/build-metadata.json
+          if-no-files-found: error
+          retention-days: 30

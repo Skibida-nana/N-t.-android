@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NỐT</string>
+    <string name="fallback_title">Không thể khởi tạo giao diện NỐT</string>
+    <string name="fallback_retry">Thử tải lại</string>
+    <string name="fallback_unsupported_webview">Android System WebView trên thiết bị không hỗ trợ WebMessageListener bảo mật. Vui lòng cập nhật Android System WebView.</string>
+    <string name="fallback_load_error">Không thể nạp tài nguyên nội bộ NỐT từ bộ nhớ ứng dụng.</string>
+</resources>

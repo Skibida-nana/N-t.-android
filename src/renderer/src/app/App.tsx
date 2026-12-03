@@ -1,0 +1,471 @@
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { mountMiniPlayerBridge } from '../player/mini-player-bridge';
+import { AppErrorBoundary } from '../components/AppErrorBoundary';
+import { MiniPlayer } from '../components/MiniPlayer';
+import { OVERLAY_Z_INDEX, OverlayHostProvider } from '../components/OverlayLayer';
+import { Sidebar } from '../components/Sidebar';
+import { TopHeader } from '../components/TopHeader';
+import { HomePage } from '../pages/HomePage';
+import { ConnectPlaybackLifecycle, connectStore } from '../stores/connect-store';
+import { libraryStore } from '../stores/library-store';
+import { playerActions } from '../stores/player-store';
+import { uiStore, useUiState } from '../stores/ui-store';
+import { useForegroundResumeState, useUiAnimationPolicy } from '../utils/animation-policy';
+import { resolveGlobalAppShortcut } from '../utils/keyboard-shortcuts';
+import {
+  initializePlatformRuntime,
+  reportAndroidBackState,
+  subscribeAndroidBackPressed,
+  usePlatformRuntime,
+} from '../utils/platform-runtime';
+import {
+  DEFAULT_BACKGROUND_BLUR_PX,
+  DEFAULT_BACKGROUND_OVERLAY_OPACITY,
+  DEFAULT_SURFACE_OPACITY,
+  clampBackgroundBlurPx,
+  clampBackgroundOverlayOpacity,
+  clampSurfaceOpacity,
+} from '../../../shared/utils/appearance-presets';
+
+const QueueDrawer = lazy(() =>
+  import('../components/QueueDrawer').then((m) => ({ default: m.QueueDrawer })),
+);
+const AlbumDetailPage = lazy(() =>
+  import('../pages/AlbumDetailPage').then((m) => ({ default: m.AlbumDetailPage })),
+);
+const ArtistDetailPage = lazy(() =>
+  import('../pages/ArtistDetailPage').then((m) => ({ default: m.ArtistDetailPage })),
+);
+const AudioLabPage = lazy(() =>
+  import('../pages/AudioLabPage').then((m) => ({ default: m.AudioLabPage })),
+);
+const LibraryPage = lazy(() =>
+  import('../pages/LibraryPage').then((m) => ({ default: m.LibraryPage })),
+);
+const NowPlayingPage = lazy(() =>
+  import('../pages/NowPlayingPage').then((m) => ({ default: m.NowPlayingPage })),
+);
+const PlaylistsPage = lazy(() =>
+  import('../pages/PlaylistsPage').then((m) => ({ default: m.PlaylistsPage })),
+);
+const MixDetailPage = lazy(() =>
+  import('../pages/MixDetailPage').then((m) => ({ default: m.MixDetailPage })),
+);
+const PlaylistDetailPage = lazy(() =>
+  import('../pages/PlaylistDetailPage').then((m) => ({ default: m.PlaylistDetailPage })),
+);
+const ProfilePage = lazy(() =>
+  import('../pages/ProfilePage').then((m) => ({ default: m.ProfilePage })),
+);
+const SearchPage = lazy(() =>
+  import('../pages/SearchPage').then((m) => ({ default: m.SearchPage })),
+);
+const SettingsPage = lazy(() =>
+  import('../pages/SettingsPage').then((m) => ({ default: m.SettingsPage })),
+);
+const ServerPage = lazy(() =>
+  import('../pages/ServerPage').then((m) => ({ default: m.ServerPage })),
+);
+const StatisticsPage = lazy(() =>
+  import('../pages/StatisticsPage').then((m) => ({ default: m.StatisticsPage })),
+);
+
+export function App() {
+  const ui = useUiState();
+  const policy = useUiAnimationPolicy(ui.preferences);
+  useForegroundResumeState();
+  const palette = uiStore.getCurrentPalette();
+  const userAccent = uiStore.getUserAccentPalette();
+  const effectiveThemeMode = uiStore.getEffectiveThemeMode();
+  const brandAccentHex = uiStore.getEffectiveBrandAccentHex();
+  const {
+    homeBackgroundMode,
+    customBackgroundUrl,
+    customBackgroundColor,
+    backgroundFit,
+    surfaceOpacity,
+    backgroundBlurPx,
+    backgroundOverlayOpacity,
+    backgroundEffects,
+    uiQualityPreset,
+  } = ui.preferences;
+  const isPowerSaver = uiQualityPreset === 'power-saver';
+  const [customBgErrorUrl, setCustomBgErrorUrl] = useState<string | null>(null);
+  const effectiveSurfaceOpacity = isPowerSaver
+    ? Math.max(0.88, clampSurfaceOpacity(surfaceOpacity, DEFAULT_SURFACE_OPACITY))
+    : clampSurfaceOpacity(surfaceOpacity, DEFAULT_SURFACE_OPACITY);
+  const effectiveBgBlurPx = isPowerSaver
+    ? 0
+    : clampBackgroundBlurPx(backgroundBlurPx, DEFAULT_BACKGROUND_BLUR_PX);
+  const effectiveBgOverlay = clampBackgroundOverlayOpacity(
+    backgroundOverlayOpacity,
+    DEFAULT_BACKGROUND_OVERLAY_OPACITY,
+  );
+
+  const platform = usePlatformRuntime();
+
+  useEffect(() => {
+    void initializePlatformRuntime();
+    void libraryStore.initialize();
+    void uiStore.hydrateFromDesktop();
+    void connectStore.initialize();
+    const unmountMiniBridge = platform.isAndroidNative ? () => {} : mountMiniPlayerBridge();
+    const unsubBack = subscribeAndroidBackPressed(() => {
+      const current = uiStore.getSnapshot();
+      if (current.isQueueOpen) {
+        uiStore.toggleQueue(false);
+        return;
+      }
+      if (current.route === 'now-playing') {
+        uiStore.closeNowPlaying();
+        return;
+      }
+      if (uiStore.canGoBack()) {
+        uiStore.goBack();
+      }
+    });
+    return () => {
+      unsubBack();
+      unmountMiniBridge();
+      libraryStore.dispose();
+      connectStore.dispose();
+    };
+  }, [platform.isAndroidNative]);
+
+  const canGoBackInUi = ui.isQueueOpen || ui.route === 'now-playing' || uiStore.canGoBack();
+  useEffect(() => {
+    if (platform.isAndroidNative) {
+      reportAndroidBackState(canGoBackInUi);
+    }
+  }, [platform.isAndroidNative, canGoBackInUi, ui.route, ui.isQueueOpen]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const cmd = resolveGlobalAppShortcut(event);
+      if (!cmd) return;
+      event.preventDefault();
+      if (cmd === 'toggle-play-pause') {
+        void playerActions.togglePlayPause();
+      } else if (cmd === 'focus-search') {
+        uiStore.navigate('search');
+      } else if (cmd === 'navigate-back') {
+        uiStore.goBack();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') {
+      return;
+    }
+    const root = document.documentElement;
+    root.dataset.theme = effectiveThemeMode;
+    root.dataset.quality = uiQualityPreset ?? 'balanced';
+    root.classList.toggle('dark', effectiveThemeMode === 'dark');
+    root.style.setProperty('--glass-opacity', String(effectiveSurfaceOpacity));
+  }, [effectiveThemeMode, uiQualityPreset, effectiveSurfaceOpacity]);
+
+  const dynamicCssVars = {
+    '--accent-primary': palette.dominant,
+    '--accent-glow-rgb': palette.glowRgb,
+    '--accent-secondary-rgb': palette.secondaryGlowRgb,
+    '--user-accent': userAccent.activeHex,
+    '--user-accent-rgb': userAccent.glowRgb,
+    '--user-accent-on': userAccent.onAccentText,
+    '--brand-accent': brandAccentHex,
+    '--brand-accent-secondary': userAccent.secondaryHex,
+    '--glass-opacity': String(effectiveSurfaceOpacity),
+    paddingTop: 'var(--safe-area-top, 0px)',
+    paddingRight: 'var(--safe-area-right, 0px)',
+    paddingBottom: 'var(--safe-area-bottom, 0px)',
+    paddingLeft: 'var(--safe-area-left, 0px)',
+  } as CSSProperties;
+
+  const isNowPlaying = ui.route === 'now-playing';
+  const isHome = ui.route === 'home';
+  const isPlaylists = ui.route === 'playlists';
+  const isEditorialSurface = isHome || isPlaylists;
+  const isProtectedBackdropRoute = isNowPlaying || isPlaylists;
+  const isLight = effectiveThemeMode === 'light';
+  const showCustomOrdinaryBg =
+    !isProtectedBackdropRoute &&
+    homeBackgroundMode === 'custom' &&
+    Boolean(customBackgroundUrl) &&
+    customBgErrorUrl !== customBackgroundUrl;
+  const mainScrollRef = useRef<HTMLElement | null>(null);
+  const scrollKey = (() => {
+    switch (ui.route) {
+      case 'home':
+        return `home:${ui.librarySourceId}`;
+      case 'library':
+        return `library:${ui.libraryTab}:${ui.librarySourceId}`;
+      case 'album-detail':
+        return `album-detail:${ui.selectedAlbumId}`;
+      case 'playlist-detail':
+        return `playlist-detail:${ui.selectedPlaylistId ?? ''}`;
+      case 'artist-detail':
+        return `artist-detail:${ui.selectedArtistName}`;
+      case 'mix-detail':
+        return `mix-detail:${ui.selectedMixId ?? ''}`;
+      default:
+        return ui.route;
+    }
+  })();
+
+  useLayoutEffect(() => {
+    const el = mainScrollRef.current;
+    if (!el || isNowPlaying) return;
+    const targetScroll = uiStore.getRouteScrollTop(scrollKey);
+    el.scrollTop = targetScroll;
+    if (targetScroll <= 0) return;
+
+    let attempts = 0;
+    let rafId = 0;
+    const restoreWhenReady = () => {
+      const node = mainScrollRef.current;
+      if (!node) return;
+      node.scrollTop = targetScroll;
+      attempts += 1;
+      if (Math.abs(node.scrollTop - targetScroll) > 4 && attempts < 18) {
+        rafId = window.requestAnimationFrame(restoreWhenReady);
+      }
+    };
+    rafId = window.requestAnimationFrame(restoreWhenReady);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [scrollKey, isNowPlaying]);
+
+  const renderActivePage = () => {
+    switch (ui.route) {
+      case 'home':
+        return <HomePage />;
+      case 'playlists':
+        return <PlaylistsPage />;
+      case 'mix-detail':
+        return <MixDetailPage />;
+      case 'library':
+        return <LibraryPage />;
+      case 'album-detail':
+        return <AlbumDetailPage />;
+      case 'playlist-detail':
+        return <PlaylistDetailPage />;
+      case 'artist-detail':
+        return <ArtistDetailPage />;
+      case 'now-playing':
+        return <NowPlayingPage />;
+      case 'audio-lab':
+        return <AudioLabPage />;
+      case 'search':
+        return <SearchPage />;
+      case 'statistics':
+        return <StatisticsPage />;
+      case 'server':
+        return <ServerPage />;
+      case 'settings':
+        return <SettingsPage />;
+      case 'profile':
+        return <ProfilePage />;
+      default:
+        return <HomePage />;
+    }
+  };
+
+  const ambientBackground = (() => {
+    if (isNowPlaying) {
+      return isLight
+        ? 'linear-gradient(180deg, #F6F6F4 0%, #F1F1EE 100%)'
+        : 'linear-gradient(180deg, #111216 0%, #0C0D10 100%)';
+    }
+
+    if (!isProtectedBackdropRoute && homeBackgroundMode === 'solid') {
+      return customBackgroundColor ?? (isLight ? '#F2F4FA' : '#0E1016');
+    }
+
+    if (
+      !backgroundEffects ||
+      isPowerSaver ||
+      (!isProtectedBackdropRoute && homeBackgroundMode === 'default') ||
+      (isPlaylists && homeBackgroundMode === 'default')
+    ) {
+      return isLight
+        ? 'linear-gradient(180deg, #F7F8FC 0%, #ECEEF5 100%)'
+        : 'linear-gradient(180deg, #0E1016 0%, #080A0F 100%)';
+    }
+
+    const glowRgb = isEditorialSurface ? palette.glowRgb : userAccent.glowRgb;
+    const secondaryRgb = isEditorialSurface ? palette.secondaryGlowRgb : userAccent.secondaryGlowRgb;
+
+    if (!isProtectedBackdropRoute && homeBackgroundMode === 'gradient') {
+      return isLight
+        ? `linear-gradient(135deg, rgba(${glowRgb}, 0.24) 0%, rgba(${secondaryRgb}, 0.14) 48%, #F4F6FB 100%)`
+        : `linear-gradient(135deg, rgba(${glowRgb}, 0.34) 0%, rgba(${secondaryRgb}, 0.18) 50%, #0A0C12 100%)`;
+    }
+
+    return isLight
+      ? `
+          radial-gradient(ellipse 64% 52% at 50% 14%, rgba(${glowRgb}, 0.20) 0%, rgba(${secondaryRgb}, 0.08) 46%, rgba(238,241,248,0) 78%),
+          radial-gradient(ellipse 46% 38% at 86% 86%, rgba(${secondaryRgb}, 0.12) 0%, rgba(238,241,248,0) 72%),
+          linear-gradient(180deg, #F7F8FC 0%, #EEF1F8 100%)
+        `
+      : `
+          radial-gradient(ellipse 64% 52% at 50% 14%, rgba(${glowRgb}, 0.28) 0%, rgba(${secondaryRgb}, 0.12) 46%, rgba(8,10,15,0) 78%),
+          radial-gradient(ellipse 46% 38% at 86% 86%, rgba(${secondaryRgb}, 0.14) 0%, rgba(8,10,15,0) 72%),
+          linear-gradient(180deg, #0E1016 0%, #080A0F 100%)
+        `;
+  })();
+
+  const bgFitClass =
+    backgroundFit === 'contain'
+      ? 'object-contain object-center'
+      : backgroundFit === 'center'
+        ? 'object-none object-center'
+        : 'object-cover object-center';
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const cmd = resolveGlobalAppShortcut(event);
+      if (!cmd) return;
+      event.preventDefault();
+      if (cmd === 'toggle-play-pause') {
+        void playerActions.togglePlayPause();
+      } else if (cmd === 'focus-search') {
+        uiStore.navigate('search');
+      } else if (cmd === 'navigate-back') {
+        uiStore.goBack();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  return (
+    <OverlayHostProvider>
+      <ConnectPlaybackLifecycle />
+      <div
+        style={dynamicCssVars}
+        data-custom-wallpaper={showCustomOrdinaryBg || undefined}
+        className={`relative flex h-screen w-screen overflow-hidden bg-[var(--bg-deep)] text-[var(--text-primary)] ${
+          policy.reducedMotionEffective ? 'reduced-motion' : ''
+        }`}
+      >
+        {/* Dynamic / Theme Default Atmospheric Backdrop */}
+        <div
+          aria-hidden="true"
+          data-testid="app-ambient-backdrop"
+          className="lp-ambient-layer pointer-events-none fixed inset-0 z-0"
+          style={{
+            background: ambientBackground,
+            filter:
+              !isProtectedBackdropRoute && !showCustomOrdinaryBg && effectiveBgBlurPx > 0
+                ? `blur(${Math.min(24, Math.round(effectiveBgBlurPx * 0.6))}px)`
+                : undefined,
+          }}
+        />
+
+        {/* Shared Ordinary-Screen Custom Background with Single Blur & Adjustable Overlay */}
+        {showCustomOrdinaryBg && customBackgroundUrl && (
+          <div
+            aria-hidden="true"
+            data-testid="app-custom-background-layer"
+            className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
+          >
+            <img
+              src={customBackgroundUrl}
+              alt=""
+              decoding="async"
+              onError={() => setCustomBgErrorUrl(customBackgroundUrl)}
+              style={{
+                filter: effectiveBgBlurPx > 0 ? `blur(${effectiveBgBlurPx}px)` : undefined,
+                transform: effectiveBgBlurPx > 0 ? 'scale(1.04)' : undefined,
+              }}
+              className={`h-full w-full transition-[filter,transform] duration-200 ${bgFitClass}`}
+            />
+            <div
+              data-testid="app-background-overlay"
+              className="absolute inset-0"
+              style={{
+                backgroundColor: isLight
+                  ? `rgba(246, 247, 251, ${effectiveBgOverlay})`
+                  : `rgba(8, 10, 15, ${effectiveBgOverlay})`,
+                backgroundImage: isLight
+                  ? 'linear-gradient(180deg, rgba(246, 247, 251, 0.56) 0%, rgba(246, 247, 251, 0.20) 26%, rgba(246, 247, 251, 0.06) 100%)'
+                  : undefined,
+              }}
+            />
+          </div>
+        )}
+
+        {/* Fixed 76px Theme-Aware Glass Sidebar */}
+        <Sidebar />
+
+        {/* Main Content Shell */}
+        <div className="relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden">
+          {!isNowPlaying && <TopHeader />}
+
+          <main
+            ref={mainScrollRef}
+            onScroll={(event) => {
+              if (!isNowPlaying) {
+                uiStore.setRouteScrollTop(scrollKey, event.currentTarget.scrollTop);
+              }
+            }}
+            style={!isNowPlaying ? { scrollPaddingBottom: '112px' } : undefined}
+            className={
+              isNowPlaying
+                ? 'flex-1 overflow-hidden'
+                : isEditorialSurface
+                  ? 'flex-1 overflow-y-auto px-6 pt-1 pb-28 sm:px-9'
+                  : 'flex-1 overflow-y-auto px-6 pt-2 pb-28 sm:px-9'
+            }
+          >
+            <AppErrorBoundary
+              resetKey={`${ui.route}:${ui.selectedPlaylistId ?? ''}:${ui.selectedAlbumId ?? ''}:${ui.selectedArtistName ?? ''}:${ui.selectedMixId ?? ''}`}
+              onGoHome={() => uiStore.navigate('home')}
+            >
+              <Suspense fallback={null}>{renderActivePage()}</Suspense>
+            </AppErrorBoundary>
+          </main>
+        </div>
+
+        {/* Floating Pill Mini Player (Hidden in Now Playing fullscreen) */}
+        <MiniPlayer />
+
+        {/* Slide-over Frosted Queue Drawer (loaded on demand when opened) */}
+        {ui.isQueueOpen && (
+          <Suspense fallback={null}>
+            <QueueDrawer />
+          </Suspense>
+        )}
+
+        {/* Subtle Toast Notification — highest semantic layer so nothing ever occludes it */}
+        {ui.toastMessage && (
+          <div
+            role="status"
+            data-testid="app-toast"
+            style={{ zIndex: OVERLAY_Z_INDEX.toast }}
+            className={`lp-glass-pill fixed flex max-w-[440px] items-center gap-3 rounded-2xl px-4 py-3 text-[13px] font-medium text-[var(--text-primary)] ${
+              isNowPlaying ? 'bottom-[96px] left-1/2 -translate-x-1/2' : 'top-20 right-8'
+            }`}
+          >
+            <span>{ui.toastMessage}</span>
+            {ui.toastAction && (
+              <button
+                type="button"
+                data-testid="app-toast-undo-btn"
+                onClick={() => {
+                  const action = ui.toastAction;
+                  uiStore.dismissToast();
+                  action?.run();
+                }}
+                className="shrink-0 rounded-lg px-2.5 py-1 text-[12px] font-semibold text-[var(--text-primary)] ring-1 ring-[var(--border-glass)] transition hover:bg-[var(--surface-hover)]"
+              >
+                {ui.toastAction.label}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </OverlayHostProvider>
+  );
+}
